@@ -1,8 +1,8 @@
 name=DeterministicPACBayes
 wandb=True
-prd=RandomForests  # binary datasets; the base classifiers are now the trees of a single random forest
+prd=RandomForests
 n=100
-trials=1
+trials=5
 seed=541944
 
 for d in HABER MUSH PHIS SVMGUIDE TTT
