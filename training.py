@@ -10,8 +10,7 @@ import wandb
 wandb.login()
 
 from data.init import Dataset, TorchDataset
-from models.majority_vote import MultipleMajorityVote, MajorityVote
-from models.pretrainedDNN import LinearMultiClassifier
+from models.majority_vote import MultipleMajorityVote
 
 from core.losses import initialize_risk
 from core.deterministic_bounding import clip_weak_learners, compute_part_bound, manual_coordinate_descent, \
@@ -21,7 +20,7 @@ from core.bounds import BOUNDS
 from core.monitors import MonitorMV
 from core.utils import *
 from core.Cbound.launcher import C_bound_optimization
-from core.optimization import stochastic_routine, evaluate_multiset, evaluate
+from core.optimization import stochastic_routine, evaluate_multiset
 
 
 @hydra.main(config_path='base_config.yaml')
@@ -64,7 +63,7 @@ def main(cfg):
             # Initialize the dataset, loss utilized, etc.
             data = Dataset(cfg.dataset, normalize=cfg.training.normalize_data,
                            data_path=Path(hydra.utils.get_original_cwd()) / "data", valid_size=0)
-            m_train = len(data.X_train)
+            m_train = len(data.X_train) / 2
 
             # Define params for each method.
             n_classes = get_n_classes(cfg.dataset)
@@ -91,140 +90,80 @@ def main(cfg):
             # This corresponds to the replacement value to use in the "crop_weak_learner" method.
             prior_value = -5 if cfg.training.distribution == "categorical" else prior_coefficient
 
-            if cfg.model.pred == "UniformStumps":
-                betas = torch.ones(n) * prior_coefficient  # uniform prior
+            betas = [torch.ones(n) * prior_coefficient] # uniform prior
 
-                model = MajorityVote(predictors, betas, n_classes, cfg.model.n, distribution_name, kl_factor, cfg.model.output)
+            # weights equivalent for each forest
+            model = MultipleMajorityVote(predictors, betas, n_classes, cfg.model.n, [1],
+                                         distribution_name, kl_factor, cfg.model.output)
 
-                # We change the dataset by the model prediction, since the stumps won't change anymore.
-                data.X_train = model.forward(torch.tensor(data.X_train))
-                data.X_test = model.forward(torch.tensor(data.X_test))
+            if cfg.training.risk == "Test":
+                tr_split = int(cfg.training.splits[0] * m_train)
+                vd_split = int((cfg.training.splits[0] + cfg.training.splits[1]) * m_train)
+                X_train, y_train = data.X_train[:tr_split], data.y_train[:tr_split]
+                X_valid, y_valid = (data.X_train[tr_split:vd_split], data.y_train[tr_split:vd_split])
+                X_trtest, y_trtest = data.X_train[vd_split:], data.y_train[vd_split:]
+                half_m_train = len(X_train) // 2
+                half_m_valid = len(X_valid) // 2
+                half_m_trtest = len(X_trtest) // 2
+                half_m_test = len(data.X_test) // 2
 
-                if cfg.training.risk == "Test":
-                    tr_split = int(cfg.training.splits[0] * m_train)
-                    vd_split = int((cfg.training.splits[0] + cfg.training.splits[1]) * m_train)
-                    X_train, y_train = data.X_train[:tr_split], data.y_train[:tr_split]
-                    X_valid, y_valid = (data.X_train[tr_split:vd_split], data.y_train[tr_split:vd_split])
-                    X_trtest, y_trtest = data.X_train[vd_split:], data.y_train[vd_split:]
-                    trainloader = DataLoader(TorchDataset(X_train, y_train),
-                                             batch_size=cfg.training.batch_size,
-                                             num_workers=cfg.num_workers, shuffle=True)
-                    validloader = DataLoader(TorchDataset(X_valid, y_valid),
-                                             batch_size=cfg.training.batch_size,
-                                             num_workers=cfg.num_workers, shuffle=True)
-                    trtestloader = DataLoader(TorchDataset(X_trtest, y_trtest),
-                                               batch_size=cfg.training.batch_size,
-                                               num_workers=cfg.num_workers, shuffle=True)
-                    testloader = DataLoader(TorchDataset(data.X_test, data.y_test), batch_size=4096,
-                                            num_workers=cfg.num_workers, shuffle=False)
-                else:
-                    trainloader = DataLoader(TorchDataset(data.X_train, data.y_train),
-                                             batch_size=cfg.training.batch_size,
-                                             num_workers=cfg.num_workers, shuffle=True)
-                    testloader = DataLoader(TorchDataset(data.X_test, data.y_test), batch_size=4096,
-                                            num_workers=cfg.num_workers, shuffle=False)
+                # We change the dataset by the model prediction, since the trees won't change anymore.
+                X_train = model.forward([X_train[half_m_train:], X_train[:half_m_train]])
+                X_valid = model.forward([X_valid[half_m_valid:], X_valid[:half_m_valid]])
+                X_trtest = model.forward([X_trtest[half_m_trtest:], X_trtest[:half_m_trtest]])
+                X_test = model.forward([data.X_test[half_m_test:], data.X_test[:half_m_test]])
 
-            elif cfg.model.pred == "RandomForests": # random forest
-                betas = [torch.ones(n // 2) * prior_coefficient, torch.ones(n // 2) * prior_coefficient] # uniform prior
+                train1 = TorchDataset(X_train[0], y_train[half_m_train:])
+                train2 = TorchDataset(X_train[1], y_train[:half_m_train])
 
-                # weights equivalent for each forest
-                model = MultipleMajorityVote(predictors, betas, n_classes, cfg.model.n, (0.5, 0.5),
-                                             distribution_name, kl_factor, cfg.model.output)
+                valid1 = TorchDataset(X_valid[0], y_valid[half_m_valid:])
+                valid2 = TorchDataset(X_valid[1], y_valid[:half_m_valid])
 
-                if cfg.training.risk == "Test":
-                    tr_split = int(cfg.training.splits[0] * m_train)
-                    vd_split = int((cfg.training.splits[0] + cfg.training.splits[1]) * m_train)
-                    X_train, y_train = data.X_train[:tr_split], data.y_train[:tr_split]
-                    X_valid, y_valid = (data.X_train[tr_split:vd_split], data.y_train[tr_split:vd_split])
-                    X_trtest, y_trtest = data.X_train[vd_split:], data.y_train[vd_split:]
-                    half_m_train = len(X_train) // 2
-                    half_m_valid = len(X_valid) // 2
-                    half_m_trtest = len(X_trtest) // 2
-                    half_m_test = len(data.X_test) // 2
+                trtest1 = TorchDataset(X_trtest[0], y_trtest[half_m_trtest:])
+                trtest2 = TorchDataset(X_trtest[1], y_trtest[:half_m_trtest])
 
-                    # We change the dataset by the model prediction, since the trees won't change anymore.
-                    X_train = model.forward([X_train[half_m_train:], X_train[:half_m_train]])
-                    X_valid = model.forward([X_valid[half_m_valid:], X_valid[:half_m_valid]])
-                    X_trtest = model.forward([X_trtest[half_m_trtest:], X_trtest[:half_m_trtest]])
-                    X_test = model.forward([data.X_test[half_m_test:], data.X_test[:half_m_test]])
+                test1 = TorchDataset(X_test[0], data.y_test[half_m_test:])
+                test2 = TorchDataset(X_test[1], data.y_test[:half_m_test])
 
-                    train1 = TorchDataset(X_train[0], y_train[half_m_train:])
-                    train2 = TorchDataset(X_train[1], y_train[:half_m_train])
+                trainloader = [
+                    DataLoader(train1, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True),
+                    DataLoader(train2, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True)
+                ]
 
-                    valid1 = TorchDataset(X_valid[0], y_valid[half_m_valid:])
-                    valid2 = TorchDataset(X_valid[1], y_valid[:half_m_valid])
+                validloader = [
+                    DataLoader(valid1, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True),
+                    DataLoader(valid2, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True)
+                ]
 
-                    trtest1 = TorchDataset(X_trtest[0], y_trtest[half_m_trtest:])
-                    trtest2 = TorchDataset(X_trtest[1], y_trtest[:half_m_trtest])
+                trtestloader = [
+                    DataLoader(trtest1, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True),
+                    DataLoader(trtest2, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True)
+                ]
 
-                    test1 = TorchDataset(X_test[0], data.y_test[half_m_test:])
-                    test2 = TorchDataset(X_test[1], data.y_test[:half_m_test])
-
-                    trainloader = [
-                        DataLoader(train1, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True),
-                        DataLoader(train2, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True)
-                    ]
-
-                    validloader = [
-                        DataLoader(valid1, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True),
-                        DataLoader(valid2, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True)
-                    ]
-
-                    trtestloader = [
-                        DataLoader(trtest1, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True),
-                        DataLoader(trtest2, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True)
-                    ]
-
-                    testloader = [DataLoader(test1, batch_size=4096, num_workers=cfg.num_workers, shuffle=False),
-                                  DataLoader(test2, batch_size=4096, num_workers=cfg.num_workers, shuffle=False)]
-                else:
-                    half_m_train = len(data.X_train) // 2
-                    tq_m_train = int(len(data.X_train) * (3 / 4))
-                    half_m_test = len(data.X_test) // 2
-                    tq_m_test = int(len(data.X_test) * (3 / 4))
-                    if cfg.training.risk == "VCdim":
-                        # We change the dataset by the model prediction, since the trees won't change anymore.
-                        data.X_train = model.forward([data.X_train[tq_m_train:], data.X_train[half_m_train:tq_m_train]])
-                        data.X_test = model.forward([data.X_test[tq_m_test:], data.X_test[half_m_test:tq_m_test]])
-                    else:
-                        # We change the dataset by the model prediction, since the trees won't change anymore.
-                        data.X_train = model.forward([data.X_train[half_m_train:], data.X_train[:half_m_train]])
-                        data.X_test = model.forward([data.X_test[half_m_test:], data.X_test[:half_m_test]])
-
-                    train1 = TorchDataset(data.X_train[0], data.y_train[half_m_train:])
-                    train2 = TorchDataset(data.X_train[1], data.y_train[:half_m_train])
-
-                    test1 = TorchDataset(data.X_test[0], data.y_test[half_m_test:])
-                    test2 = TorchDataset(data.X_test[1], data.y_test[:half_m_test])
-
-                    trainloader = [
-                        DataLoader(train1, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers,
-                                   shuffle=True),
-                        DataLoader(train2, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers,
-                                   shuffle=True)
-                    ]
-
-                    testloader = [DataLoader(test1, batch_size=4096, num_workers=cfg.num_workers, shuffle=False),
-                                  DataLoader(test2, batch_size=4096, num_workers=cfg.num_workers, shuffle=False)]
-
+                testloader = [DataLoader(test1, batch_size=4096, num_workers=cfg.num_workers, shuffle=False),
+                              DataLoader(test2, batch_size=4096, num_workers=cfg.num_workers, shuffle=False)]
             else:
-                # Adding the bias
-                data.X_train = torch.hstack((torch.tensor(data.X_train), torch.ones((data.X_train.shape[0], 1))))
-                data.X_test = torch.hstack((torch.tensor(data.X_test), torch.ones((data.X_test.shape[0], 1))))
+                half_m_train = len(data.X_train) // 2
+                tq_m_train = int(len(data.X_train) * (3 / 4))
+                if cfg.training.risk == "VCdim":
+                    # We change the dataset by the model prediction, since the trees won't change anymore.
+                    data.X_train = model.forward([data.X_train[tq_m_train:]])
+                    data.X_test = model.forward([data.X_test])
+                else:
+                    # We change the dataset by the model prediction, since the trees won't change anymore.
+                    data.X_train = model.forward([data.X_train[half_m_train:]])
+                    data.X_test = model.forward([data.X_test])
 
-                input_size = len(data.X_train[0])
-                output_size = n_classes
-                # Here, the model corresponds in a linear layer; not a vector of voters, but a matrix of weights
-                betas = torch.zeros(input_size, output_size)  # uniform prior
-                n = input_size * output_size
+                train2 = TorchDataset(data.X_train[0], data.y_train[half_m_train:])
 
-                # Here, no need to compute a forward pass on the dataset: it directly corresponds to the embedding
-                model = LinearMultiClassifier(input_size, output_size, betas, cfg.model.posterior_std, cfg.model.output)
+                test2 = TorchDataset(data.X_test[0], data.y_test)
 
-                trainloader = DataLoader(TorchDataset(data.X_train, data.y_train), batch_size=cfg.training.batch_size,
-                                         num_workers=cfg.num_workers, shuffle=True)
-                testloader = DataLoader(TorchDataset(data.X_test, data.y_test), batch_size=4096,
-                                        num_workers=cfg.num_workers, shuffle=False)
+                trainloader = [
+                    DataLoader(train2, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers,
+                               shuffle=True)
+                ]
+
+                testloader = [DataLoader(test2, batch_size=4096, num_workers=cfg.num_workers, shuffle=False)]
 
             monitor = MonitorMV(SAVE_DIR)
             optimizer = Adam(model.parameters(), lr=cfg.training.lr)
@@ -251,8 +190,7 @@ def main(cfg):
                 #   The proposed bounds are optimized with risk = FO, since the objective function is similar to that
                 #   of the factor-2 bound.
                 if cfg.training.risk == "FO":
-                    part_bnd = compute_part_bound(model, bound, m_train, n, trainloader, loss, distribution_name,
-                                                  final_bound['bound'], multiclass)
+                    part_bnd = compute_part_bound(model, bound, m_train, n, trainloader, loss, distribution_name, final_bound['bound'])
                     # The dirichlet distribution is not allowed for the benchmarks algorithms
                     deterministic_bound = final_bound['bound'] * 2 if cfg.training.distribution != "dirichlet" else 2
 
@@ -276,13 +214,9 @@ def main(cfg):
 
                         # We need to recompute the train error, test error, and the bounds
                         part_bnd_tnd = compute_part_bound(model, bound, m_train, n, trainloader, loss,
-                                                          distribution_name, None, multiclass)
-                        if multiclass:
-                            val_routine = evaluate_multiset
-                            test_routine = evaluate_multiset
-                        else:
-                            val_routine = evaluate
-                            test_routine = evaluate
+                                                          distribution_name, None)
+                        val_routine = evaluate_multiset
+                        test_routine = evaluate_multiset
                         train_error = val_routine(trainloader, model)
                         test_error = test_routine(testloader, model)
 

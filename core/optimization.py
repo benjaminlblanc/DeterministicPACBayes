@@ -7,32 +7,6 @@ from core.bounds import test_set_bound, vcdim_bound
 from core.deterministic_bounding import compute_bound, compute_part_bound
 
 
-def train_stochastic(dataloader, model, optimizer, epoch, bound=None, loss=None, monitor=None):
-    """
-    Training loop for when pred in [StumpsUniform, LinearClassifier].
-    """
-    model.train()
-
-    last_iter = epoch * len(dataloader)
-
-    for i, batch in enumerate(dataloader):
-        m_batch = len(batch[0])
-        data = batch[1], batch[0]
-
-        optimizer.zero_grad()
-
-        # If there is a bound to optimize, we optimize it; otherwise, we minimize the risk
-        if bound is not None:
-            cost = bound(m_batch, model, model.risk(data, loss), sample=False)
-        else:
-            cost = model.risk(data, loss)
-
-        cost.backward()
-        optimizer.step()
-
-        if monitor:
-            monitor.write(last_iter + i, train={"Train-obj": cost.item()})
-
 def train_stochastic_multiset(dataloaders, model, optimizer, epoch, bound=None, loss=None, monitor=None):
     """
     Training loop for when pred == RandomForests. This requires particularities, because each batch is separated into a
@@ -62,32 +36,6 @@ def train_stochastic_multiset(dataloaders, model, optimizer, epoch, bound=None, 
 
         if monitor:
             monitor.write(last_iter + i, train={"Train-obj": cost.item()})
-
-
-def evaluate(dataloader, model, epoch=-1, bounds=None, loss=None, monitor=None, tag="val"):
-    """
-    Evaluation loop for when pred in [StumpsUniform, LinearClassifier].
-    """
-    model.eval()
-
-    risk = torch.tensor(0.)
-    m = torch.tensor(0)
-
-    for batch in dataloader:
-        data = batch[1], batch[0]
-        risk += model.risk(data, loss=loss, mean=False)
-        m += len(data[0])
-    risk /= m
-    total_metrics = {"error": risk.item()}
-    if bounds is not None:
-        for k in bounds.keys():
-            if bounds[k] is not None:
-                total_metrics[k] = bounds[k](m, model, risk, False).item()
-
-    if monitor:
-        monitor.write(epoch, **{tag: total_metrics})
-
-    return total_metrics
 
 
 def evaluate_multiset(dataloaders, model, epoch=-1, bounds=None, loss=None, monitor=None, tag="val"):
@@ -135,10 +83,7 @@ def stochastic_routine(trainloader, validloader, trtestloader, testloader, model
     best_model = deepcopy(model)
     no_improv = 0
 
-    if pred_type == 'RandomForests':
-        train_routine, val_routine, test_routine = train_stochastic_multiset, evaluate_multiset, evaluate_multiset
-    else:
-        train_routine, val_routine, test_routine = train_stochastic, evaluate, evaluate
+    train_routine, val_routine, test_routine = train_stochastic_multiset, evaluate_multiset, evaluate_multiset
 
     metric_to_optimize = bound_type if bound is not None else "error"
 
@@ -191,8 +136,7 @@ def stochastic_routine(trainloader, validloader, trtestloader, testloader, model
 
     if risk_type == "FO":
         n = torch.prod(torch.tensor(best_model.get_unchanged_post().shape))
-        partition_bound = compute_part_bound(best_model, bound, m, n, trainloader, loss, distribution_name,
-                                                    final_bound['bound'], multiclass=n_classes > 2)
+        partition_bound = compute_part_bound(best_model, bound, m, n, trainloader, loss, distribution_name, final_bound['bound'])
         string += f"; partition bound: {round(partition_bound.item(), 4)}\n"
     else:
         string += "\n"

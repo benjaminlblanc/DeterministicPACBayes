@@ -1,7 +1,6 @@
 import prtpy
 import torch
 import numpy as np
-from torch.utils.data import DataLoader
 
 from core.utils import Phi, I
 from tqdm import tqdm
@@ -24,7 +23,7 @@ def get_indices(possible_values, sums):
         possible_values[cur[0][0]] = -1
     return [tot_1, tot_2]
 
-def get_b_c(possible_values, n, n_per_feature, distribution, multiclass):
+def get_b_c(possible_values, n, distribution):
     """
     Returns the lower and upper bounds of the b and c quantities.
     """
@@ -63,45 +62,7 @@ def get_b_c(possible_values, n, n_per_feature, distribution, multiclass):
     smallest_sum = torch.min(sum_1, sum_2)
 
     ### We then compute the relevant values for the lower bound on b, and the upper bound on c (min/max error). ###
-    if multiclass:
-        min_err, max_err = 0, biggest_sum + smallest_sum
-    else:
-        cum_possible_values = []
-        if distribution != 'gaussian':
-            for j in range(n // (2 * n_per_feature)):
-                cum_possible_values.append(
-                    np.hstack((0, np.cumsum(
-                        possible_values_np[:n // 2][int(j * n_per_feature):int((j + 1) * n_per_feature)]))) - \
-                    np.flip(np.hstack((0, np.cumsum(
-                        np.flip(possible_values_np[:n // 2][int(j * n_per_feature):int((j + 1) * n_per_feature)]))))) - \
-                    np.flip(np.hstack((0, np.cumsum(
-                        np.flip(possible_values_np[n // 2:][int(j * n_per_feature):int((j + 1) * n_per_feature)]))))) + \
-                    np.hstack((0, np.cumsum(
-                        possible_values_np[n // 2:][int(j * n_per_feature):int((j + 1) * n_per_feature)]))))
-        else:
-            for j in range(n // n_per_feature):
-                cum_possible_values.append(
-                    np.hstack((0, np.cumsum(possible_values_np[int(j * n_per_feature):int((j + 1) * n_per_feature)]))) - \
-                    np.flip(np.hstack((0, np.cumsum(
-                        np.flip(possible_values_np[int(j * n_per_feature):int((j + 1) * n_per_feature)]))))))
-        min_err = 0
-        max_err = 0
-        for j in range(len(cum_possible_values)):
-            current_min = np.inf
-            current_max = -np.inf
-            for k in range(n_per_feature + 1):
-                if cum_possible_values[j][k] < current_min:
-                    current_min = cum_possible_values[j][k]
-                if cum_possible_values[j][k] > current_max:
-                    current_max = cum_possible_values[j][k]
-            min_err += current_min
-            max_err += current_max
-        if distribution != 'gaussian':
-            max_err = (sum_absolute + torch.tensor(max(np.abs(max_err), np.abs(min_err)))) / 2
-            min_err = sum_absolute - max_err
-        else:
-            max_err = torch.tensor(max(np.abs(max_err), np.abs(min_err)))
-            min_err = -max_err
+    min_err, max_err = 0, biggest_sum + smallest_sum
 
     ## We are now ready to compute the lower and upper bounds for both b anc c.
     if distribution == "categorical":
@@ -109,18 +70,13 @@ def get_b_c(possible_values, n, n_per_feature, distribution, multiclass):
     elif distribution == "dirichlet":
         return I(max_err, min_err), I(smallest_sum, biggest_sum)
     elif distribution == "gaussian":
-        return Phi(max_err / n ** 0.5), Phi((smallest_sum - biggest_sum) / n ** 0.5)
+        return Phi(max_err / n ** 0.5), 1 - Phi((biggest_sum - smallest_sum) / n ** 0.5)
 
 def compute_bound(model, bound, n, trainloader, loss, disintegrated):
     """
     Pipeline for computing a bound.
     """
-    if type(trainloader) == DataLoader: # pred in [StumpsUniform, LinearClassifier]
-        cur_PB_bound = 0
-        for _, batch in enumerate(trainloader):
-            train_data = batch[1], batch[0]
-            cur_PB_bound += (len(batch[1]) / n) * bound(n, model, model.risk(train_data, loss), disintegrated)
-    elif type(trainloader) == list: # pred == RandomForests
+    if type(trainloader) == list: # pred == RandomForests
         cur_PB_bound, count = 0, 0
         pbar = range(len(trainloader[0]))
         for i, *batches in zip(pbar, *trainloader):
@@ -134,17 +90,16 @@ def compute_bound(model, bound, n, trainloader, loss, disintegrated):
         cur_PB_bound = bound(n, model, model.risk(trainloader, loss), disintegrated)
     return cur_PB_bound
 
-def compute_part_bound(model, bound, m, n, trainloader, loss, distribution_name, Gibbs_risk=None, multiclass=False):
+def compute_part_bound(model, bound, m, n, trainloader, loss, distribution_name, Gibbs_risk=None):
     """
     Pipeline for computing the deterministic bound.
     """
     post = model.get_post()
-    b, c = get_b_c(post, n, model.n_per_feature, distribution_name, multiclass)
+    b, c = get_b_c(post, n, distribution_name)
 
     # If the bound on the Gibbs risk is not given, we have to compute it
     if Gibbs_risk is None:
         Gibbs_risk = compute_bound(model, bound, m, trainloader, loss, False)
-
     return (Gibbs_risk - b) / (c - b)
 
 def clip_weak_learners(model, m, bound, trainloader, loss, prior_coefficient, distribution_name):

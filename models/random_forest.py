@@ -28,23 +28,10 @@ def two_forests(n, X, y, samples_prop, max_depth, binary, output_type, two_ways)
     # Number of example to train the first forest on (default: have both forests to train on the same amount of data).
     m = int(len(X) * 0.5)
 
-    if two_ways:
-        # Learn one prior.
-        trees1 = trained_random_forest(n, (X[:m], y[:m]), samples_prop=samples_prop, max_depth=max_depth)
-
-        # Learn the other prior.
-        trees2 = trained_random_forest(n, (X[m:], y[m:]), samples_prop=samples_prop, max_depth=max_depth)
-    else:
-        # Learn one prior.
-        trees1 = trained_random_forest(n, (X, y), samples_prop=samples_prop, max_depth=max_depth)
-
-        # Learn the other prior.
-        trees2 = trained_random_forest(n, (X, y), samples_prop=samples_prop, max_depth=max_depth)
-
+    trees1 = trained_random_forest(n, (X[:m], y[:m]), samples_prop=samples_prop, max_depth=max_depth)
     predictors1 = lambda x: trees_predict(x, trees1, binary_dataset=binary, output_type=output_type)
-    predictors2 = lambda x: trees_predict(x, trees2, binary_dataset=binary, output_type=output_type)
 
-    return (predictors1, predictors2), 2 * n
+    return [predictors1], n
 
 def trained_random_forest(n, data, samples_prop=1., max_depth=None):
     """
@@ -56,8 +43,16 @@ def trained_random_forest(n, data, samples_prop=1., max_depth=None):
         bootstrap = False
         samples_prop = None
 
-    forest = RandomForestClassifier(n_estimators=n, criterion="gini", max_depth=max_depth, bootstrap=bootstrap,
-                                    max_samples=samples_prop, n_jobs=-1, class_weight='balanced_subsample')
+    forest = RandomForestClassifier(n_estimators=n,
+                                    criterion="gini",
+                                    max_depth=max_depth,
+                                    max_features='sqrt',
+                                    min_samples_split=2,
+                                    min_samples_leaf=1,
+                                    bootstrap=bootstrap,
+                                    max_samples=samples_prop,
+                                    n_jobs=-1,
+                                    class_weight='balanced_subsample')
     forest.fit(*data)
 
     return forest.estimators_

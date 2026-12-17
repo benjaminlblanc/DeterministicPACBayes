@@ -3,7 +3,6 @@ import torch
 
 from core.kl_inv import klInvFunction
 from core.utils import bin_cum
-from models.majority_vote import MultipleMajorityVote
 
 
 def test_set_bound(m_err, m, delta):
@@ -40,17 +39,10 @@ def seeger_bound(m, model, risk, delta, div, disintegrated=False, coeff=1, order
         kl = model.KL()
 
     # We compute the constant depending on the predictor type and the bound type
-    if isinstance(model, MultipleMajorityVote): # informed priors
-        kl *= 2
-        if div == 'Renyi':
-            const = (2 * order - 1) / (order - 1) * np.log(2 / delta) + np.log(2 * m)
-        else:
-            const = np.log(2 * m / delta)
+    if div == 'Renyi':
+        const = (2 * order - 1) / (order - 1) * np.log(2 / delta) + np.log(2 * m ** 0.5)
     else:
-        if div == 'Renyi':
-            const = (2 * order - 1) / (order - 1) * np.log(2 / delta) + np.log(2 * m ** 0.5)
-        else:
-            const = np.log(2 * (m ** 0.5) / delta)
+        const = np.log(2 * (m ** 0.5) / delta)
 
     if coeff == 0:
         bound = 1

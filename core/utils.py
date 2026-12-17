@@ -66,25 +66,16 @@ def create_root_dir(cfg):
 
 
 def initialize_predictors(cfg, data):
-    if cfg.model.pred == "UniformStumps":
-        return uniform_decision_stumps(cfg.model.n, data.X_train.shape[1], data.X_train.min(0),
-                                       data.X_train.max(0), cfg.model.stump_init, cfg.training.distribution)
-    elif cfg.model.pred == "RandomForests":
-        if cfg.training.risk == "Test":
-            m_train = int(len(data.X_train) * cfg.training.splits[0])
-            return two_forests(cfg.model.n, data.X_train[:m_train], data.y_train[:m_train], samples_prop=cfg.model.samples_prop,
-                               max_depth=cfg.model.max_tree_depth, binary=data.binary, output_type=cfg.model.output, two_ways=False)
-        elif cfg.training.risk == "VCdim":
-            m_train = len(data.X_train) // 2
-            return two_forests(cfg.model.n, data.X_train[:m_train], data.y_train[:m_train], samples_prop=cfg.model.samples_prop,
-                               max_depth=cfg.model.max_tree_depth, binary=data.binary, output_type=cfg.model.output, two_ways=False)
-        return two_forests(cfg.model.n, data.X_train, data.y_train, samples_prop=cfg.model.samples_prop,
-                           max_depth=cfg.model.max_tree_depth, binary=data.binary, output_type=cfg.model.output, two_ways=True)
-    elif cfg.model.pred == "LinearClassifier":
-        # The linear classifier has its dataset being processed by a deep neural network implicitly.
-        #   Therefore, no need for base classifiers computing predictions.
-        return None, 1
-    raise NotImplementedError
+    if cfg.training.risk == "Test":
+        m_train = int(len(data.X_train) * cfg.training.splits[0])
+        return two_forests(cfg.model.n, data.X_train[:m_train], data.y_train[:m_train], samples_prop=cfg.model.samples_prop,
+                           max_depth=cfg.model.max_tree_depth, binary=data.binary, output_type=cfg.model.output, two_ways=False)
+    elif cfg.training.risk == "VCdim":
+        m_train = len(data.X_train) // 2
+        return two_forests(cfg.model.n, data.X_train[:m_train], data.y_train[:m_train], samples_prop=cfg.model.samples_prop,
+                           max_depth=cfg.model.max_tree_depth, binary=data.binary, output_type=cfg.model.output, two_ways=False)
+    return two_forests(cfg.model.n, data.X_train, data.y_train, samples_prop=cfg.model.samples_prop,
+                       max_depth=cfg.model.max_tree_depth, binary=data.binary, output_type=cfg.model.output, two_ways=True)
 
 
 def updating_first_seed_results(seed_results, time, train_err, test_err, deterministic_bound, final_bound, part_bnd):
