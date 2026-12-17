@@ -3,19 +3,22 @@ import torch
 from sklearn.ensemble import RandomForestClassifier
 
 
-def two_forests(n, X, y, samples_prop, max_depth, binary, output_type, two_ways):
+def two_forests(n, X, y, samples_prop, max_depth, binary, output_type):
     """
-    Create a collection of two random forests classifiers.
+    Learn a single random forest on (X, y) and wrap it as a set of base classifiers.
 
-    n (int): number of tree per forest classifier.
-    r (float): proportion of examples for training the first forest VS the other one.
+    The caller is responsible for passing only the half of the training set that is reserved for learning the trees;
+        the majority vote weights are then learned on the other half (see training.py).
+    (The name is kept for backward compatibility: earlier versions learned two forests, one on each half.)
+
+    n (int): number of trees in the forest.
     X, y: features and labels to learn on.
-    max_samples, max_depth (ints): sklearn.ensemble.RandomForestClassifier argument.
-    binary (bool): whether of not the dataset is binary.
+    samples_prop (float): proportion of examples used to train each tree (sklearn's max_samples).
+    max_depth (int or "None"): sklearn.ensemble.RandomForestClassifier argument.
+    binary (bool): whether or not the dataset is binary.
     output_type (str): whether the trees must predict a class or a class probability for every class.
-    two_ways (bool): whether to train the two forests on different data.
 
-    Returns both the forests in a tuple, and the total number of base classifiers (trees, 2 * n).
+    Returns a list containing one predictor function (the forest), and the number of base classifiers (n).
     """
     assert type(n) == int, f"n must be an integer, got {n}."
     assert 0 <= samples_prop <= 1, f"samples_prop (cfg.model.samples_prop) must be in [0, 1], got {samples_prop}."
@@ -25,18 +28,16 @@ def two_forests(n, X, y, samples_prop, max_depth, binary, output_type, two_ways)
     if max_depth == "None":
         max_depth = None
 
-    # Number of example to train the first forest on (default: have both forests to train on the same amount of data).
-    m = int(len(X) * 0.5)
+    trees = trained_random_forest(n, (X, y), samples_prop=samples_prop, max_depth=max_depth)
+    predictors = lambda x: trees_predict(x, trees, binary_dataset=binary, output_type=output_type)
 
-    trees1 = trained_random_forest(n, (X[:m], y[:m]), samples_prop=samples_prop, max_depth=max_depth)
-    predictors1 = lambda x: trees_predict(x, trees1, binary_dataset=binary, output_type=output_type)
+    return [predictors], n
 
-    return [predictors1], n
 
 def trained_random_forest(n, data, samples_prop=1., max_depth=None):
     """
-    Create a trained sklearn.ensemble.RandomForestClassifier instance.
-    max_samples (float): proportion of data used to train each tree.
+    Create a trained sklearn.ensemble.RandomForestClassifier instance and return its trees.
+    samples_prop (float): proportion of data used to train each tree.
     """
     bootstrap = True
     if samples_prop == 1.:
@@ -61,6 +62,9 @@ def trained_random_forest(n, data, samples_prop=1., max_depth=None):
 def trees_predict(x, trees, binary_dataset=True, output_type="class"):
     """
     Depending on the output_type, returns the prediction of each tree in the forest.
+
+    Note: the trees in forest.estimators_ are fitted on the *encoded* labels (0, ..., n_classes - 1), not on the
+        original ones. For binary datasets (labels in {-1, 1}), the trees thus predict in {0, 1}, hence the mapping below.
     """
     if output_type == "proba":
         pred = torch.stack([torch.from_numpy(t.predict_proba(x)).float() for t in trees], 1)

@@ -66,23 +66,6 @@ def create_mv_Sigma(oh_y_pred_minus_oh_y_i):
     return Sigma_full
 
 
-def create_nn_mu(theta, y_pred, i):
-    """
-    Creation of the mu values for the neural network gaussian stochastic average loss (see paper).
-    """
-    theta_minus_theta_i = theta - theta[:, [i]]
-    mu_full = torch.matmul(y_pred, theta_minus_theta_i)
-    correct_indexes = torch.arange(len(mu_full[0])) != i
-    return mu_full[:, correct_indexes]
-
-
-def create_nn_Sigma(y_pred):
-    """
-    Creation of the Sigma values for the neural network gaussian stochastic average loss (see paper).
-    """
-    return torch.sum(y_pred ** 2, dim=1)
-
-
 def create_notable_idx(unique_idx):
     """
     Given a vector of indices, returns the first index for every unique index.
@@ -129,59 +112,33 @@ def purge_redundant_mv_variables(y_pred_minus_y_i, mu, Sigma):
 
 def gaussian_cdf_precomputations(y_pred, y_target, theta, n_classes, order, pred_type, output_type):
     """
-    Prepare the data for computing the normal distribution CDF required by the gaussian average stochastic loss (see
-        paper). For the majority vote, we compute the
+    Prepare the data for computing the normal distribution CDF required by the multiclass gaussian average stochastic
+        loss (see paper), and returns the loss of each example. pred_type is unused (only RandomForests is supported).
     """
     cdfs = []
-    mus = []
-    Sigmas = []
     # Given the form of the average stochastic loss, we must iterate for each class of the labels and compute the loss
     #   for the examples in these classes independently.
     for i in range(n_classes):
         y_target_is_i = (y_target == i).squeeze()
         if torch.sum(y_target_is_i) > 0:
-            if pred_type == "RandomForests":
-                if output_type == 'class':
-                    if n_classes == 2:
-                        y_pred = (y_pred + 1) / 2
-                        y_target = (y_target + 1) / 2
-                    one_hot_y_pred = torch.nn.functional.one_hot(y_pred[y_target_is_i].to(torch.long),
-                                                                 n_classes).to(torch.float)
-                else:
-                    one_hot_y_pred = y_pred[y_target_is_i]
-                # Precomputation that serves in both the mu and the Sigma computation (once again, see paper).
-                oh_y_pred_minus_oh_y_i = one_hot_y_pred - one_hot_y_pred[:, :, [i]]
-                mu = create_mv_mu(theta, oh_y_pred_minus_oh_y_i)
-                Sigma = create_mv_Sigma(oh_y_pred_minus_oh_y_i)
-                # It is important not to keep the redundant dimensions of the resulting multivariate gaussian
-                #   distribution; necessary for Sigma to be positive semi-definite.
-                purged_y_pred_minus_y_i, purged_mu, purged_Sigma = purge_redundant_mv_variables(oh_y_pred_minus_oh_y_i,
-                                                                                                mu, Sigma)
-                # Each example yield a particular mu and Sigma; each of them must be treated independently.
-                for j in range(len(mu)):
-                    cdfs.append((1 - MultinormalCDF.apply(purged_mu[j], purged_Sigma[j])) ** order.item())
-            elif pred_type == "LinearClassifier":
-                # For the LinearClassifier, the resulting Sigma is such that we omit the covariance terms; the resulting
-                #   multivariate gaussian has a CDF that can be computed as the product of each marginal CDF. This
-                #   facilitates the computation and permits multiple computations (examples to be treated) at once.
-                mus.append(create_nn_mu(theta, y_pred[y_target_is_i], i))
-                Sigmas.append(create_nn_Sigma(y_pred[y_target_is_i]))
-    if pred_type == "LinearClassifier":
-        mu = torch.vstack(mus)
-        Sigma = torch.hstack(Sigmas)
-        cdfs += (1 - NormalCDF.apply(mu, Sigma)) ** order.item()
+            if output_type == 'class':
+                # Only called for multiclass tasks (the binary gaussian loss has a closed form, see moment_loss).
+                one_hot_y_pred = torch.nn.functional.one_hot(y_pred[y_target_is_i].to(torch.long),
+                                                             n_classes).to(torch.float)
+            else:
+                one_hot_y_pred = y_pred[y_target_is_i]
+            # Precomputation that serves in both the mu and the Sigma computation (once again, see paper).
+            oh_y_pred_minus_oh_y_i = one_hot_y_pred - one_hot_y_pred[:, :, [i]]
+            mu = create_mv_mu(theta, oh_y_pred_minus_oh_y_i)
+            Sigma = create_mv_Sigma(oh_y_pred_minus_oh_y_i)
+            # It is important not to keep the redundant dimensions of the resulting multivariate gaussian
+            #   distribution; necessary for Sigma to be positive semi-definite.
+            purged_y_pred_minus_y_i, purged_mu, purged_Sigma = purge_redundant_mv_variables(oh_y_pred_minus_oh_y_i,
+                                                                                            mu, Sigma)
+            # Each example yield a particular mu and Sigma; each of them must be treated independently.
+            for j in range(len(mu)):
+                cdfs.append((1 - MultinormalCDF.apply(purged_mu[j], purged_Sigma[j])) ** order.item())
     return cdfs
-
-
-def erf_approximation(x):
-    """
-    19th degree Taylor approximation of the erf function.
-    """
-    x = torch.clamp(x, -2, 2)
-    summed = 0
-    for i in range(20):
-        summed += ((-1) ** i * x ** (2 * i + 1)) / (math.factorial(i) * (2 * i + 1))
-    return summed * 2 / math.sqrt(math.pi)
 
 
 class MultinormalCDF(torch.autograd.Function):
@@ -202,25 +159,3 @@ class MultinormalCDF(torch.autograd.Function):
         truncated_expectation = -torch.sqrt(torch.diagonal(purged_Sigma) / (2 * math.pi)) * torch.exp(
                 -1 / 2 * torch.matmul(torch.matmul(purged_mu.reshape(1, -1), torch.inverse(purged_Sigma)), purged_mu))
         return grad * torch.matmul(torch.inverse(purged_Sigma), truncated_expectation), torch.tensor(0)
-
-
-class NormalCDF(torch.autograd.Function):
-    """
-    Cumulative distribution function of the normal distribution; its forward and backward passes.
-    """
-    @staticmethod
-    def forward(ctx, mu, Sigma):
-        ctx.save_for_backward(mu, Sigma)
-        # We estimate the CDF of the multi gaussian distribution by the product of the marginal distributions.
-        Sigma_ref = Sigma.unsqueeze(1).repeat(1, mu.shape[1])
-        return torch.prod(1 / 2 * (1 - erf_approximation(mu / (torch.sqrt(2 * (2 * Sigma_ref))))), dim=1)
-
-    @staticmethod
-    def backward(ctx, grad):
-        mu, Sigma = ctx.saved_tensors
-        Sigma_repeated = Sigma.unsqueeze(1).repeat(1, mu.shape[1])
-        # We estimate the gradient by omitting the covariance terms (see paper).
-        truncated_expectation = -torch.sqrt((2 * Sigma_repeated) / (2 * math.pi)) * torch.exp(
-            -1 / 2 * mu ** 2 / (2 * Sigma_repeated))
-        return grad.unsqueeze(1).repeat(1, mu.shape[1]) * (
-                    2 * Sigma_repeated) ** -1 * truncated_expectation, torch.tensor(0)

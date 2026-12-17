@@ -7,11 +7,9 @@ is_using_wandb: --
 model:
   n: --
   prior: --
-  pred: --
-  stump_init: ones
+  pred: RandomForests
   samples_prop: 0.5
   max_tree_depth: None
-  posterior_std: --
   output: class
 
 training:
@@ -22,12 +20,8 @@ training:
   risk: --
   distribution: --
   rand_N: --
-  compute_disintegration: False
   normalize_data: True
-  splits: [0.6, 0.2, 0.2]
 
 bound:
   delta: 0.05
   type: "seeger"
-  order: --
-  n_grid: --

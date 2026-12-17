@@ -3,31 +3,27 @@ from time import time
 from tqdm import tqdm
 import torch
 
-from core.bounds import test_set_bound, vcdim_bound
-from core.deterministic_bounding import compute_bound, compute_part_bound
+from core.bounds import vcdim_bound
+from core.deterministic_bounding import compute_part_bound
 
 
 def train_stochastic_multiset(dataloaders, model, optimizer, epoch, bound=None, loss=None, monitor=None):
     """
-    Training loop for when pred == RandomForests. This requires particularities, because each batch is separated into a
-        set of predictions by a first forest, and a set of predictions by the other forest.
+    Training loop over a list of dataloaders (one per majority vote of a MultipleMajorityVote; a single one here).
+        Each batch is given to the model as a list of (labels, predictions of the base classifiers) pairs.
     """
     model.train()
 
     last_iter = epoch * len(dataloaders[0])
 
-    pbar = range(len(dataloaders[0]))
-
-    for i, *batches in zip(pbar, *dataloaders):
-        X = [batch[0] for batch in batches]
-        # sum sizes of loaders
-        m_batch = sum(map(len, X))
-        data = [(batches[i][1], X[i]) for i in range(len(batches))]
+    for i, batches in enumerate(zip(*dataloaders)):
+        data = [(batch[1], batch[0]) for batch in batches]
+        m_batch = sum(len(batch[0]) for batch in batches)
         optimizer.zero_grad()
 
         if bound is not None:
             # If there is a bound to optimize, we optimize it; otherwise, we minimize the risk
-            cost = bound(m_batch, model, model.risk(data, loss), False)
+            cost = bound(m_batch, model, model.risk(data, loss))
         else:
             cost = model.risk(data, loss)
 
@@ -40,7 +36,8 @@ def train_stochastic_multiset(dataloaders, model, optimizer, epoch, bound=None, 
 
 def evaluate_multiset(dataloaders, model, epoch=-1, bounds=None, loss=None, monitor=None, tag="val"):
     """
-    Evaluation loop for when pred in [StumpsUniform, LinearClassifier].
+    Evaluation loop over a list of dataloaders (see train_stochastic_multiset). If no loss is given, the deterministic
+        risk (majority vote error) is computed.
     """
     model.eval()
 
@@ -48,10 +45,9 @@ def evaluate_multiset(dataloaders, model, epoch=-1, bounds=None, loss=None, moni
     m = 0
 
     for batches in zip(*dataloaders):
-        X = [batch[0] for batch in batches]
-        data = [(batches[i][1], X[i]) for i in range(len(batches))]
+        data = [(batch[1], batch[0]) for batch in batches]
         risk += model.risk(data, loss=loss, mean=False)
-        m += len(X[0])
+        m += len(batches[0][0])
 
     risk /= m
     total_metrics = {"error": risk.item()}
@@ -59,7 +55,7 @@ def evaluate_multiset(dataloaders, model, epoch=-1, bounds=None, loss=None, moni
     if bounds is not None:
         for k in bounds.keys():
             if bounds[k] is not None:
-                total_metrics[k] = bounds[k](m, model, risk, False).item()
+                total_metrics[k] = bounds[k](m, model, risk).item()
 
     if monitor:
         monitor.write(epoch, **{tag: total_metrics})
@@ -67,23 +63,19 @@ def evaluate_multiset(dataloaders, model, epoch=-1, bounds=None, loss=None, moni
     return total_metrics
 
 
-def stochastic_routine(trainloader, validloader, trtestloader, testloader, model, optimizer, bound, m, loss,
-                       monitor, lr_scheduler, n_classes, cfg):
+def stochastic_routine(trainloader, testloader, model, optimizer, bound, m, loss, monitor, lr_scheduler, cfg):
     """
     Main training pipeline.
+    m (int): number of examples the majority vote weights are learned on.
     """
     bound_type = cfg.bound.type
     num_epochs = cfg.training.num_epochs
-    compute_disintegration = cfg.training.compute_disintegration
     distribution_name = cfg.training.distribution
     risk_type = cfg.training.risk
-    pred_type = cfg.model.pred
 
     best_obj = float("inf")
     best_model = deepcopy(model)
     no_improv = 0
-
-    train_routine, val_routine, test_routine = train_stochastic_multiset, evaluate_multiset, evaluate_multiset
 
     metric_to_optimize = bound_type if bound is not None else "error"
 
@@ -94,12 +86,10 @@ def stochastic_routine(trainloader, validloader, trtestloader, testloader, model
     for e in pbar:
         no_improv += 1
         # A training epoch is completed
-        train_routine(trainloader, model, optimizer, epoch=e, bound=bound, loss=loss, monitor=monitor)
-        # Just for monitoring purposes
-        if validloader is None:
-            train_stats = val_routine(trainloader, model, epoch=e, bounds={bound_type: bound}, loss=loss, monitor=monitor, tag="train")
-        else:
-            train_stats = val_routine(validloader, model, epoch=e, bounds={bound_type: bound}, loss=loss, monitor=monitor, tag="train")
+        train_stochastic_multiset(trainloader, model, optimizer, epoch=e, bound=bound, loss=loss, monitor=monitor)
+        # Model selection is done on the training set.
+        train_stats = evaluate_multiset(trainloader, model, epoch=e, bounds={bound_type: bound}, loss=loss,
+                                        monitor=monitor, tag="train")
 
         pbar.set_description("train obj %s" % train_stats[metric_to_optimize])
         # If there are improvements, we update the best model
@@ -114,58 +104,22 @@ def stochastic_routine(trainloader, validloader, trtestloader, testloader, model
             break
     t2 = time()
 
-    test_error = test_routine(testloader, best_model)
+    test_error = evaluate_multiset(testloader, best_model)
+    # The reported train error is the majority vote error (best_obj may be a bound or a surrogate loss).
+    train_error = evaluate_multiset(trainloader, best_model)
     string = f"Test error: {round(test_error['error'], 4)}"
-    if metric_to_optimize == "error":
-        if cfg.training.risk == "Test":
-            trtest_error = test_routine(trtestloader, best_model)
-            bound = test_set_bound(int(trtest_error['error'] * m * cfg.training.splits[2]),
-                                   torch.tensor(int(m * cfg.training.splits[2])), cfg.bound.delta)
-            string += f"; test-set bound: {round(bound, 4)}"
-        elif cfg.training.risk == "VCdim":
-            error = test_routine(trainloader, best_model)
-            bound = vcdim_bound(m, model, error['error'], cfg.bound.delta)
-            string += f"; VC-dim bound: {round(bound, 4)}"
-        train_error = {'error': best_obj}
-        final_bound = {'bound': bound}
-        string += "\n"
+    if risk_type == "VCdim":
+        final_bound = {'bound': vcdim_bound(m, best_model, train_error['error'], cfg.bound.delta)}
+        string += f"; VC-dim bound: {round(final_bound['bound'], 4)}"
     else:
-        train_error = val_routine(trainloader, best_model)
         final_bound = {'bound': round(best_obj, 4)}
         string += f"; {bound_type} bound: {round(best_obj, 4)}"
 
     if risk_type == "FO":
         n = torch.prod(torch.tensor(best_model.get_unchanged_post().shape))
-        partition_bound = compute_part_bound(best_model, bound, m, n, trainloader, loss, distribution_name, final_bound['bound'])
-        string += f"; partition bound: {round(partition_bound.item(), 4)}\n"
-    else:
-        string += "\n"
+        partition_bound = compute_part_bound(best_model, bound, m, n, trainloader, loss, distribution_name,
+                                             final_bound['bound'])
+        string += f"; partition bound: {round(partition_bound.item(), 4)}"
     print(string)
-
-    # The disintegration can only be computed for two different types of risk: FO (yielding KL_disintegration) and
-    #   Dis_Renyi (yielding Renyi_disintegration).
-    if risk_type in ['FO', 'Dis_Renyi'] and compute_disintegration:
-        print("Computing the average stats. over 20 random posterior draw...")
-        test_errors = []
-        bounds = []
-        model_to_randomize = deepcopy(best_model)
-        best_model_post = best_model.get_post()
-        for i in range(20):
-            # We first draw a new posterior and assign it
-            model_to_randomize.random_draw_new_post()
-            # We then computed the several considered metrics
-            test_errors.append(test_routine(testloader, model_to_randomize)['error'])
-            bounds.append(compute_bound(model_to_randomize, bound, m, trainloader, loss, disintegrated=True))
-            # And we set back the optimal posterior, so that the draw is done according to the correct distribution
-            model_to_randomize.set_post(best_model_post)
-        test_error['error_sampled'] = torch.mean(torch.tensor(test_errors)).item()
-        test_error['error_sampled_std'] = torch.std(torch.tensor(test_errors)).item()
-        final_bound['bound_sampled'] = torch.mean(torch.tensor(bounds)).item()
-        final_bound['bound_sampled_std'] = torch.std(torch.tensor(bounds)).item()
-    else:
-        test_error['error_sampled'] = 0
-        test_error['error_sampled_std'] = 0
-        final_bound['bound_sampled'] = 0
-        final_bound['bound_sampled_std'] = 0
 
     return best_model, final_bound, train_error, test_error, t2 - t1

@@ -1,39 +1,32 @@
 project_name (str): Project name in wandb and in local saves.
 dataset (str): Dataset to train on. Choices between (binary) 'MUSH', 'TTT', 'HABER', 'PHIS', 'ADULT', 'CODRNA',
-    'SVMGUIDE', (multi-class) 'MNIST', 'PENDIGITS', 'PROTEIN', 'SENSORLESS', 'SHUTTLE', 'FASHION', (embedded)
-    'CIFAR10_Inception_v3'.
+    'SVMGUIDE', (multi-class) 'MNIST', 'PENDIGITS', 'PROTEIN', 'SENSORLESS', 'SHUTTLE', 'FASHION'.
+    The training set is split in two halves: a random forest is learned on the first half, and the majority vote
+    weights over its trees are learned on the second half.
 num_trials (int): Number of run (random seed) to consider.
 num_workers (int): For dataloaders.
 is_using_wandb (bool): Whether to save the results in wandb.
 
 model:
-  n (int): Number of base classifiers, only for pred in [UniformStumps, RandomForests]: if UniformStumps, 2*M per
-    feature; if RandomForests, M tree per forest (two forests).
+  n (int): Number of base classifiers, i.e. number of trees in the forest.
   prior (int or str): Choices between and int or 'adjusted', meaning 1/number of base classifiers.
-  pred (str): Choices between UniformStumps, RandomForests, LinearClassifier.
-  stump_init (str): Choices between 'ones' and 'rand'. Only for pred = UniformStumps.
-  samples_prop (float): Proportion used for bootstrapping when learning the RandomForest. Only for pred = RandomForests.
-  max_tree_depth (int): sklearn.ensemble.RandomForestClassifier arguments. Only for pred = RandomForests.
-  posterior_std (float > 0): Standard deviation of the posterior initialization. Only for pred = LinearClassifier.
-  output (str): Choices between 'class', 'proba', 'embedding'. 'class' is such that the base classifier prediction is a
-    class, while for 'proba', the base classifier output the probability for each class. 'embedding' is such that an
-    embedding is computed in the place of the input.
+  pred (str): Only 'RandomForests' is supported.
+  samples_prop (float): Proportion used for bootstrapping when learning the random forest.
+  max_tree_depth (int or None): sklearn.ensemble.RandomForestClassifier argument.
+  output (str): Choices between 'class' and 'proba'. 'class' is such that the base classifier prediction is a
+    class, while for 'proba', the base classifier output the probability for each class.
 
 training:
   seed (int): Random seed.
   lr (float): Learning rate.
   batch_size (int): Batch size
   num_epochs (int): Maximum number of epochs to train on.
-  risk (str): Choices between 'Tr', 'FO', 'SO', 'Bin', 'Cbound', 'Dis_Renyi'. The first one train the true risk
-    directly. For the other ones, see the article. 'Dis_KL' is computed implicitly with 'FO'.
+  risk (str): Choices between 'FO', 'SO', 'Bin', 'Cbound', 'VCdim'. 'VCdim' minimizes the majority vote error directly
+    and reports a VC-dimension bound. For the other ones, see the article.
   distribution (str): Choices between 'categorical', 'dirichlet', 'gaussian'.
   rand_N (int): A parameter for the Binomial algorithm (see paper). Only for risk = 'Bin'.
-  compute_disintegration (bool): Whether to compute disintegrated bound. Only for risk in ['FO', 'Dis_Renyi'].
   normalize_data (bool): Whether to normalize the features. Recommended to use True.
-  splits (list of three floats): Train, valid and test splits.
 
 bound:
   delta (float): Confidence parameter.
-  type (str): Bound to optimize. Choices between 'seeger', 'triple'.
-  order: Parameter of the Renyi divergence. Only for risk = 'Dis_Renyi'.
-  n_grid: Number of order that are tested for the Renyi divergence. Only for risk = 'Dis_Renyi'.
+  type (str): Bound to optimize. Only 'seeger' is used.

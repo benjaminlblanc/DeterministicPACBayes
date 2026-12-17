@@ -10,9 +10,9 @@ class MajorityVote(torch.nn.Module):
     kl_factor (float): KL penalty factor.
     output_type (str): type of prediction rendered by the base classifiers.
     """
-    def __init__(self, voters, prior, n_classes, n_per_feature, distr_name, kl_factor=1., output_type='class'):
+    def __init__(self, voters, prior, n_classes, distr_name, kl_factor=1., output_type='class'):
         super(MajorityVote, self).__init__()
-        
+
         if distr_name not in ["dirichlet", "gaussian", "categorical"]:
             raise NotImplementedError
 
@@ -20,9 +20,8 @@ class MajorityVote(torch.nn.Module):
         self.distribution_name = distr_name
         self.n_classes = n_classes
         self.output_type = output_type
-        self.n_per_feature = n_per_feature
 
-        # We inialize the current distribution.
+        # We initialize the current distribution.
         self.post = None
         self.distribution = distr_dict[distr_name](self.post, self.n_classes, self.output_type)
 
@@ -51,12 +50,6 @@ class MajorityVote(torch.nn.Module):
     def KL(self):
         return self.kl_factor * self.distribution.KL(self.prior)
 
-    def Renyi(self, order):
-        return self.distribution.Renyi(self.prior, order)
-
-    def KL_disintegrated(self):
-        return self.distribution.KL_disintegrated(self.prior)
-
     def get_post(self):
         return self.distribution.get_post()
 
@@ -69,38 +62,36 @@ class MajorityVote(torch.nn.Module):
     def set_post(self, value):
         assert len(value) == self.num_voters
         self.post = torch.nn.Parameter(value, requires_grad=True)
-         
-        if self.distribution_name == "categorical": # make sure params sum to 1
+
+        if self.distribution_name == "categorical":
             self.distribution.theta = self.post
         elif self.distribution_name == "dirichlet":
             self.distribution.alpha = self.post
         elif self.distribution_name == "gaussian":
             self.distribution.w = self.post
 
-    def random_draw_new_post(self):
-        value = self.distribution.random_sample()
-        self.set_post(value)
-
 class MultipleMajorityVote(torch.nn.Module):
     """
-    Create a set of majority votes, given a set of random forest classifiers.
-    prior (torch.tensor of size <number of base classifiers>): prior weights for every base classifier.
+    A weighted combination of majority votes, one per set of voters. In the current setup, a single forest is used,
+        so there is a single majority vote with weight 1.
+    voter_sets (list): one predictor function per majority vote.
+    priors (list of torch.tensor of size <number of base classifiers>): prior weights for each majority vote.
     n_classes (int): number of classes for the given task.
-    weights (tuple of floats summing to 1): weight of each base majority vote.
+    weights (list of floats summing to 1): weight of each base majority vote.
     kl_factor (float): KL penalty factor.
     output_type (str): type of prediction rendered by the base classifiers.
     """
-    def __init__(self, voter_sets, priors, n_classes, n_per_feature, weights, distr_name, kl_factor=1., output_type='class'):
+    def __init__(self, voter_sets, priors, n_classes, weights, distr_name, kl_factor=1., output_type='class'):
         super(MultipleMajorityVote, self).__init__()
 
         assert len(voter_sets) == len(priors), "must specify same number of voter_sets and priors"
-        assert sum(weights) == 1., weights
+        assert len(voter_sets) == len(weights), "must specify one weight per voter set"
+        assert abs(sum(weights) - 1.) < 1e-8, weights
 
-        self.mvs = torch.nn.ModuleList([MajorityVote(voters, prior, n_classes, n_per_feature, distr_name, kl_factor, output_type)
+        self.mvs = torch.nn.ModuleList([MajorityVote(voters, prior, n_classes, distr_name, kl_factor, output_type)
                                         for voters, prior in zip(voter_sets, priors)])
         self.weights = weights
         self.distribution_name = distr_name
-        self.n_per_feature = n_per_feature
 
     def forward(self, xs):
         return [mv.forward(x) for mv, x in zip(self.mvs, xs)]
@@ -113,12 +104,6 @@ class MultipleMajorityVote(torch.nn.Module):
 
     def KL(self):
         return sum([w * mv.KL() for mv, w in zip(self.mvs, self.weights)])
-
-    def Renyi(self, order):
-        return sum([w * mv.Renyi(order) for mv, w in zip(self.mvs, self.weights)])
-
-    def KL_disintegrated(self):
-        return sum([w * mv.KL_disintegrated() for mv, w in zip(self.mvs, self.weights)])
 
     def get_post(self):
         return torch.cat([mv.get_post() for mv in self.mvs], 0)
@@ -133,7 +118,3 @@ class MultipleMajorityVote(torch.nn.Module):
         value = torch.reshape(value, (len(self.mvs), -1))
         for i in range(len(self.mvs)):
             self.mvs[i].set_post(value[i])
-
-    def random_draw_new_post(self):
-        for i in range(len(self.mvs)):
-            self.mvs[i].random_draw_new_post()

@@ -7,9 +7,14 @@ A work by [Leblanc and Germain](https://arxiv.org/abs/2510.25569).
 - Use Python 3.8.20.
 - Install the other requirements from the `requirements.txt` file.
 
+### Setup
+
+The training set is split in two halves. A random forest is learned on the first half; its trees are the base
+classifiers of a majority vote whose weights are learned (by minimizing a PAC-Bayes bound) on the second half.
+
 ### Reproducing the main results
 
-To reproduce the paper's main results, run `bash run/run_stumps.sh` and `bash run/run_forests.sh` in the terminal.
+To reproduce the paper's main results, run `bash run/run_stumps.sh` (binary datasets) and `bash run/run_forests.sh` (multiclass datasets) in the terminal. Both scripts now use random forests.
 
 ### Saving the runs in Weights & Biases
 
@@ -17,7 +22,7 @@ Set the `is_using_wandb` hyperparameter from the shell script that is used (`run
 
 ### Managing the other hyperparameters
 
-The generic hyperparameters are found in `base_config.yaml`. The more specific hyperparameters are found in the shell scripts. Take a look at the `hyperparameters_dictionary.txt` file to learn more about the effect of the many tunable hyperparameters.
+The generic hyperparameters are found in `base_config.yaml`. The more specific hyperparameters are found in the shell scripts. Take a look at the `hyperparameters_dictionnary.txt` file to learn more about the effect of the many tunable hyperparameters.
 
 ### Shoutout to some inspiration
 

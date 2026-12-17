@@ -1,5 +1,3 @@
-import torch
-
 from tensorboardX import SummaryWriter
 
 class MonitorMV:

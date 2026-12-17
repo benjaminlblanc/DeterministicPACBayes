@@ -11,10 +11,8 @@ def create_config_dico(cfg):
             'n': cfg['model']['n'],
             'prior': cfg['model']['prior'],
             'pred': cfg['model']['pred'],
-            'stump_init': cfg['model']['stump_init'],
             'samples_prop': cfg['model']['samples_prop'],
             'max_tree_depth': cfg['model']['max_tree_depth'],
-            'posterior_std': cfg['model']['posterior_std'],
             'output': cfg['model']['output'],
 
             'seed': cfg['training']['seed'],
@@ -24,13 +22,10 @@ def create_config_dico(cfg):
             'risk': cfg['training']['risk'],
             'distribution': cfg['training']['distribution'],
             'rand_N': cfg['training']['rand_N'],
-            'compute_disintegration': cfg['training']['compute_disintegration'],
             'normalize_data': cfg['training']['normalize_data'],
 
             'delta': cfg['bound']['delta'],
-            'type':  cfg['bound']['type'],
-            'order':  cfg['bound']['order'],
-            'n_grid':  cfg['bound']['n_grid']}
+            'type':  cfg['bound']['type']}
     return dico
 
 def create_run_name(config, seed):
@@ -38,5 +33,5 @@ def create_run_name(config, seed):
     Given a dictionary of config, returns a run name.
     """
     return 'dataset=' + config['dataset'] + '_distr=' + config['distribution'] + '_risk=' + config['risk'] + \
-        '_pred-type=' + config['pred'] + '_stump-init=' + str(config['stump_init']) + '_output=' + \
+        '_pred-type=' + config['pred'] + '_output=' + \
         str(config['output']) + '_prior=' + str(config['prior']) + '_seed=' + str(seed)

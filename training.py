@@ -1,6 +1,7 @@
 import hydra
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 from torch.optim import Adam
@@ -18,9 +19,18 @@ from core.deterministic_bounding import clip_weak_learners, compute_part_bound, 
 from core.wandb_formatting import create_config_dico, create_run_name
 from core.bounds import BOUNDS
 from core.monitors import MonitorMV
-from core.utils import *
+from core.utils import whether_to_run_run, create_root_dir, deterministic, get_n_classes, initialize_predictors, \
+    split_halves, updating_first_seed_results, updating_last_seed_results
 from core.Cbound.launcher import C_bound_optimization
 from core.optimization import stochastic_routine, evaluate_multiset
+
+
+def make_loader(X, y, batch_size, num_workers, shuffle):
+    """
+    The training / evaluation routines expect a list of dataloaders (one per majority vote in MultipleMajorityVote).
+        Since a single forest is learned, the list always contains a single dataloader.
+    """
+    return [DataLoader(TorchDataset(X, y), batch_size=batch_size, num_workers=num_workers, shuffle=shuffle)]
 
 
 @hydra.main(config_path='base_config.yaml')
@@ -29,8 +39,7 @@ def main(cfg):
     whether_to_run_run(cfg)
 
     # For each run, there exists a unique repository.
-    ROOT_DIR = create_root_dir(cfg)
-    ROOT_DIR = Path(ROOT_DIR)
+    ROOT_DIR = Path(create_root_dir(cfg))
     print("Results will be saved in: ", ROOT_DIR.resolve(), ".")
 
     train_errors, test_errors, bounds, times = [], [], [], []
@@ -63,107 +72,41 @@ def main(cfg):
             # Initialize the dataset, loss utilized, etc.
             data = Dataset(cfg.dataset, normalize=cfg.training.normalize_data,
                            data_path=Path(hydra.utils.get_original_cwd()) / "data", valid_size=0)
-            m_train = len(data.X_train) / 2
 
-            # Define params for each method.
             n_classes = get_n_classes(cfg.dataset)
             multiclass = n_classes > 2
-            loss, bound_coeff, kl_factor, div = initialize_risk(cfg, n_classes)
+            loss, bound_coeff, kl_factor = initialize_risk(cfg, n_classes)
             distribution_name = cfg.training.distribution
 
-            delta = cfg.bound.delta
-            if cfg.training.risk == 'Dis_Renyi':
-                # If risk == Dis_Renyi, we account for the fact that n_grid values for "order" were considered.
-                delta /= cfg.bound.n_grid
-
-            # The main bound to optimize, and the surrogate bound to test (if risk == FO).
-            validloader, trtestloader = None, None
-            if cfg.training.risk in ['Test', 'VCdim']:
-                bound = None
-            else:
-                bound = lambda _, modl, risk, sample: BOUNDS[cfg.bound.type](m_train, model, risk, delta, div, False,
-                                                                              bound_coeff, cfg.bound.order)
-            # Initializing the predictors, the number of base classifiers.
+            ### Base classifiers: a forest learned on the first half of the training set. ###
             predictors, n = initialize_predictors(cfg, data)
             # This corresponds to the prior value to consider for each parameter.
             prior_coefficient = 1 / n if cfg.model.prior == "adjusted" else int(cfg.model.prior)
-            # This corresponds to the replacement value to use in the "crop_weak_learner" method.
-            prior_value = -5 if cfg.training.distribution == "categorical" else prior_coefficient
+            # This corresponds to the replacement value to use in the "clip_weak_learners" method.
+            prior_value = -5 if distribution_name == "categorical" else prior_coefficient
 
-            betas = [torch.ones(n) * prior_coefficient] # uniform prior
+            betas = [torch.ones(n) * prior_coefficient]  # uniform prior
+            model = MultipleMajorityVote(predictors, betas, n_classes, [1.], distribution_name, kl_factor,
+                                         cfg.model.output)
 
-            # weights equivalent for each forest
-            model = MultipleMajorityVote(predictors, betas, n_classes, cfg.model.n, [1],
-                                         distribution_name, kl_factor, cfg.model.output)
+            ### Majority vote weights: learned on the second half of the training set. ###
+            # The trees won't change anymore, so the inputs are replaced once and for all by the trees' predictions.
+            idx = split_halves(data)
+            X_mv = model.forward([data.X_train[idx:]])[0]
+            y_mv = data.y_train[idx:]
+            X_test = model.forward([data.X_test])[0]
 
-            if cfg.training.risk == "Test":
-                tr_split = int(cfg.training.splits[0] * m_train)
-                vd_split = int((cfg.training.splits[0] + cfg.training.splits[1]) * m_train)
-                X_train, y_train = data.X_train[:tr_split], data.y_train[:tr_split]
-                X_valid, y_valid = (data.X_train[tr_split:vd_split], data.y_train[tr_split:vd_split])
-                X_trtest, y_trtest = data.X_train[vd_split:], data.y_train[vd_split:]
-                half_m_train = len(X_train) // 2
-                half_m_valid = len(X_valid) // 2
-                half_m_trtest = len(X_trtest) // 2
-                half_m_test = len(data.X_test) // 2
+            m_train = len(y_mv)
+            trainloader = make_loader(X_mv, y_mv, batch_size=cfg.training.batch_size, num_workers=cfg.num_workers,
+                                      shuffle=True)
+            testloader = make_loader(X_test, data.y_test, batch_size=4096, num_workers=cfg.num_workers, shuffle=False)
 
-                # We change the dataset by the model prediction, since the trees won't change anymore.
-                X_train = model.forward([X_train[half_m_train:], X_train[:half_m_train]])
-                X_valid = model.forward([X_valid[half_m_valid:], X_valid[:half_m_valid]])
-                X_trtest = model.forward([X_trtest[half_m_trtest:], X_trtest[:half_m_trtest]])
-                X_test = model.forward([data.X_test[half_m_test:], data.X_test[:half_m_test]])
-
-                train1 = TorchDataset(X_train[0], y_train[half_m_train:])
-                train2 = TorchDataset(X_train[1], y_train[:half_m_train])
-
-                valid1 = TorchDataset(X_valid[0], y_valid[half_m_valid:])
-                valid2 = TorchDataset(X_valid[1], y_valid[:half_m_valid])
-
-                trtest1 = TorchDataset(X_trtest[0], y_trtest[half_m_trtest:])
-                trtest2 = TorchDataset(X_trtest[1], y_trtest[:half_m_trtest])
-
-                test1 = TorchDataset(X_test[0], data.y_test[half_m_test:])
-                test2 = TorchDataset(X_test[1], data.y_test[:half_m_test])
-
-                trainloader = [
-                    DataLoader(train1, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True),
-                    DataLoader(train2, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True)
-                ]
-
-                validloader = [
-                    DataLoader(valid1, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True),
-                    DataLoader(valid2, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True)
-                ]
-
-                trtestloader = [
-                    DataLoader(trtest1, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True),
-                    DataLoader(trtest2, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers, shuffle=True)
-                ]
-
-                testloader = [DataLoader(test1, batch_size=4096, num_workers=cfg.num_workers, shuffle=False),
-                              DataLoader(test2, batch_size=4096, num_workers=cfg.num_workers, shuffle=False)]
+            # The bound to optimize (none for VCdim, which directly minimizes the error). The bound is always computed
+            #   with the total number of examples m_train, whatever the batch size.
+            if cfg.training.risk == 'VCdim':
+                bound = None
             else:
-                half_m_train = len(data.X_train) // 2
-                tq_m_train = int(len(data.X_train) * (3 / 4))
-                if cfg.training.risk == "VCdim":
-                    # We change the dataset by the model prediction, since the trees won't change anymore.
-                    data.X_train = model.forward([data.X_train[tq_m_train:]])
-                    data.X_test = model.forward([data.X_test])
-                else:
-                    # We change the dataset by the model prediction, since the trees won't change anymore.
-                    data.X_train = model.forward([data.X_train[half_m_train:]])
-                    data.X_test = model.forward([data.X_test])
-
-                train2 = TorchDataset(data.X_train[0], data.y_train[half_m_train:])
-
-                test2 = TorchDataset(data.X_test[0], data.y_test)
-
-                trainloader = [
-                    DataLoader(train2, batch_size=cfg.training.batch_size // 2, num_workers=cfg.num_workers,
-                               shuffle=True)
-                ]
-
-                testloader = [DataLoader(test2, batch_size=4096, num_workers=cfg.num_workers, shuffle=False)]
+                bound = lambda _, modl, risk: BOUNDS[cfg.bound.type](m_train, modl, risk, cfg.bound.delta, bound_coeff)
 
             monitor = MonitorMV(SAVE_DIR)
             optimizer = Adam(model.parameters(), lr=cfg.training.lr)
@@ -172,8 +115,8 @@ def main(cfg):
 
             # The Cbound algorithm has a training pipeline of his own.
             if cfg.training.risk == "Cbound":
-                cbound, tr_err, te_err, time = C_bound_optimization(cfg, data.X_train.numpy(), data.y_train,
-                                                                         data.X_test.numpy(), data.y_test)
+                cbound, tr_err, te_err, time = C_bound_optimization(cfg, X_mv.numpy(), y_mv,
+                                                                    X_test.numpy(), data.y_test)
                 seed_results["deterministic_bound"] = cbound
                 seed_results["train-error"] = tr_err
                 seed_results["train-error_finetune"] = tr_err
@@ -183,26 +126,27 @@ def main(cfg):
             else:
                 # First training phase
                 model, final_bound, train_error, test_error, time = \
-                    stochastic_routine(trainloader, validloader, trtestloader, testloader, model, optimizer, bound,
-                                       m_train, loss, monitor, lr_scheduler, n_classes, cfg)
+                    stochastic_routine(trainloader, testloader, model, optimizer, bound, m_train, loss, monitor,
+                                       lr_scheduler, cfg)
                 # part_bnd refers to the partition bound.
                 #   deterministic_bound refers to the benchmark bound (factor 2, in the case of risk = FO).
                 #   The proposed bounds are optimized with risk = FO, since the objective function is similar to that
                 #   of the factor-2 bound.
                 if cfg.training.risk == "FO":
-                    part_bnd = compute_part_bound(model, bound, m_train, n, trainloader, loss, distribution_name, final_bound['bound'])
+                    part_bnd = compute_part_bound(model, bound, m_train, n, trainloader, loss, distribution_name,
+                                                  final_bound['bound'])
                     # The dirichlet distribution is not allowed for the benchmarks algorithms
-                    deterministic_bound = final_bound['bound'] * 2 if cfg.training.distribution != "dirichlet" else 2
+                    deterministic_bound = final_bound['bound'] * 2 if distribution_name != "dirichlet" else 2
 
                     # Results are compiled in the 'seed_results' dictionary
                     seed_results = updating_first_seed_results(seed_results, time, train_error, test_error,
-                                                               deterministic_bound, final_bound, part_bnd.item())
+                                                               deterministic_bound, part_bnd.item())
 
-                    if cfg.training.distribution == "gaussian" and multiclass:
+                    if distribution_name == "gaussian" and multiclass:
                         # The partition bound does not concern the multiclass gaussian approach
                         part_bnd_tnd = part_bnd
                     else:
-                        # Cropping the weight of base predictors that barely have an effect on the prediction
+                        # Clipping the weight of base predictors that barely have an effect on the prediction
                         model = clip_weak_learners(model, m_train, bound, trainloader, loss, prior_value,
                                                    distribution_name)
 
@@ -214,18 +158,16 @@ def main(cfg):
 
                         # We need to recompute the train error, test error, and the bounds
                         part_bnd_tnd = compute_part_bound(model, bound, m_train, n, trainloader, loss,
-                                                          distribution_name, None)
-                        val_routine = evaluate_multiset
-                        test_routine = evaluate_multiset
-                        train_error = val_routine(trainloader, model)
-                        test_error = test_routine(testloader, model)
+                                                          distribution_name)
+                        train_error = evaluate_multiset(trainloader, model)
+                        test_error = evaluate_multiset(testloader, model)
 
                     # Results are compiled in the 'seed_results' dictionary
                     seed_results = updating_last_seed_results(seed_results, cfg, train_error, test_error,
                                                               part_bnd_tnd.item(), i)
                 else:
                     seed_results = updating_first_seed_results(seed_results, time, train_error, test_error,
-                                                               final_bound['bound'], final_bound, part_bnd=2)
+                                                               final_bound['bound'], part_bnd=2)
                     seed_results = updating_last_seed_results(seed_results, cfg, train_error, test_error,
                                                               part_bnd_tnd=2, i=i)
 
@@ -248,6 +190,7 @@ def main(cfg):
                "time": (np.mean(times), np.std(times))}
 
     np.save(ROOT_DIR / "err-b.npy", results)
+
 
 if __name__ == "__main__":
     main()
